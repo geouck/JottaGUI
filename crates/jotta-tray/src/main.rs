@@ -458,7 +458,9 @@ fn main() {
     .spawn()
     .expect("could not start tray service");
 
-    // Poll status every 3s and refresh the tray.
+    // Poll status og opdater tray — battery-tuned (PR #21): 15s ved OK,
+    // backoff 30s→60s→120s når jottad ikke svarer (powertop viste ellers
+    // flere jotta-cli-spawns/s konstant).
     // The tray stays alive regardless of jottad state — State::Offline
     // just shows the offline icon. The user can restart jottad from the
     // Status page banner or manually; the poller picks up the new state.
@@ -469,11 +471,14 @@ fn main() {
     std::thread::spawn(move || {
         // Sidste sample til hastighedsberegning (kun denne tråd rører den).
         let mut last: Option<(std::time::Instant, u64, u64)> = None;
+        let mut err_streak: u32 = 0;
         loop {
         if poll_quit.load(Ordering::SeqCst) {
             break;
         }
-        match poll_client.run(&JottaCommand::Status) {
+        let res = poll_client.run(&JottaCommand::Status);
+        let poll_failed = res.is_err();
+        match res {
             Ok(out) => match jotta_core::json::parse(out.stdout.trim()).map(|v| Status::from_json(&v)) {
                 Ok(status) => {
                     let mut st = poll_state.lock().unwrap();
@@ -579,13 +584,26 @@ fn main() {
             );
         }
         poll_handle.update(|_tray| {});
-        std::thread::sleep(Duration::from_secs(3));
+        // Battery-tuned (PR #21): 15s ved OK, backoff 30s→60s→120s ved fejl.
+        let interval = if poll_failed {
+            err_streak = (err_streak + 1).min(3);
+            match err_streak {
+                1 => Duration::from_secs(30),
+                2 => Duration::from_secs(60),
+                _ => Duration::from_secs(120),
+            }
+        } else {
+            err_streak = 0;
+            Duration::from_secs(15)
+        };
+        std::thread::sleep(interval);
         }
     });
 
     // Main thread: wait for a quit request from the menu, then shut down cleanly.
+    // 1s er rigeligt — 200ms gav 5 unødige wakeups/s (powertop).
     while !quit.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_secs(1));
     }
     handle.shutdown().wait();
     let _ = std::fs::remove_file(&pid_file);
