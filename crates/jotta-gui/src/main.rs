@@ -73,6 +73,22 @@ impl Clone for App {
     }
 }
 
+// --- Polling-intervaller (batteri-tunet, PR #21) ---
+// powertop på Fedora KDE viste busy-loop fra glib::idle_add_local-drains
+// (~960 ms/s CPU på release-build) plus konstante jotta-cli-spawns.
+// Pollerne backer nu off ved fejl/skjult vindue; idle drains kører på
+// timeout i stedet for idle (se UI_DRAIN_INTERVAL).
+const STATUS_POLL_ACTIVE_SYNC: Duration = Duration::from_secs(3); // #20's aktive interval
+const STATUS_POLL_IDLE: Duration = Duration::from_secs(10); // #20's idle-interval
+const STATUS_POLL_HIDDEN: Duration = Duration::from_secs(30);
+const STATUS_POLL_ERROR: Duration = Duration::from_secs(30);
+const STATUS_POLL_ERROR_MAX: Duration = Duration::from_secs(120);
+const INFO_POLL: Duration = Duration::from_secs(15);
+/// Main-loop drain for worker->UI mpsc-kanaler. SKAL være timeout-kilder:
+/// glib::idle_add_local + Continue spinner GTK-main-loopen ved 100% CPU når
+/// kanalen er tom (powertop: jotta-desktop ~960 ms/s ved ~2 events/s).
+const UI_DRAIN_INTERVAL: Duration = Duration::from_millis(250);
+
 fn main() {
     // --- CLI-flag efter kutyme: -v/--verbose (kan gentages), --debug, -q/--quiet.
     // Fallback: JOTTA_DESKTOP_VERBOSE=1|debug|trace. Resten af argv videresendes
@@ -956,7 +972,7 @@ fn build_ui(app: &adw::Application, shutdown: Arc<AtomicBool>) {
         // (panic_cannot_unwind -> abort). Derfor: ALDRIG hold et RefCell-borrow
         // på tværs af GTK-kald der kan emitte signaler — kun korte borrows der
         // slippes før selve kaldet.
-        glib::idle_add_local(move || {
+        glib::timeout_add_local(UI_DRAIN_INTERVAL, move || {
             let rx = toast_rx.lock().unwrap();
             while let Ok(msg) = rx.try_recv() {
                 let state2 = state.clone();
@@ -1621,7 +1637,7 @@ fn build_ui(app: &adw::Application, shutdown: Arc<AtomicBool>) {
     ));
 
     // Double-click / activate row -> navigate into directory or show file revisions.
-    // Worker thread fetches JSON listing; result via mpsc + idle_add_local.
+    // Worker thread fetches JSON listing; result via mpsc + UI-drain timeout (UI_DRAIN_INTERVAL).
     // Channel carries LsResult (plain data: Folders / Revisions / Empty + error string).
     restore_list.connect_row_activated(clone!(
         #[strong]
@@ -1656,7 +1672,7 @@ fn build_ui(app: &adw::Application, shutdown: Arc<AtomicBool>) {
                     let data_rx = Arc::new(Mutex::new(data_rx));
                     let list = restore_list.clone();
                     let sel = restore_selected.clone();
-                    glib::idle_add_local(move || {
+                    glib::timeout_add_local(UI_DRAIN_INTERVAL, move || {
                         let rx = data_rx.lock().unwrap();
                         match rx.try_recv() {
                             Ok(result) => {
@@ -1691,7 +1707,7 @@ fn build_ui(app: &adw::Application, shutdown: Arc<AtomicBool>) {
                     let list = restore_list.clone();
                     let sel = restore_selected.clone();
                     let path_label = restore_path_label.clone();
-                    glib::idle_add_local(move || {
+                    glib::timeout_add_local(UI_DRAIN_INTERVAL, move || {
                         let rx = data_rx.lock().unwrap();
                         match rx.try_recv() {
                             Ok(result) => {
@@ -1747,7 +1763,7 @@ fn build_ui(app: &adw::Application, shutdown: Arc<AtomicBool>) {
             let data_rx = Arc::new(Mutex::new(data_rx));
             let list_r = list.clone();
             let sel_r = sel.clone();
-            glib::idle_add_local(move || {
+            glib::timeout_add_local(UI_DRAIN_INTERVAL, move || {
                 let rx = data_rx.lock().unwrap();
                 match rx.try_recv() {
                     Ok(result) => {
@@ -1790,7 +1806,7 @@ fn build_ui(app: &adw::Application, shutdown: Arc<AtomicBool>) {
             let data_rx = Arc::new(Mutex::new(data_rx));
             let list_r = list.clone();
             let sel_r = sel.clone();
-            glib::idle_add_local(move || {
+            glib::timeout_add_local(UI_DRAIN_INTERVAL, move || {
                 let rx = data_rx.lock().unwrap();
                 match rx.try_recv() {
                     Ok(result) => {
@@ -1903,7 +1919,7 @@ Vil du erstatte den?",
         let list = restore_downloads_list.clone();
         let (data_tx, data_rx) = std::sync::mpsc::channel::<Vec<jotta_core::remote::DownloadEntry>>();
         let data_rx = Arc::new(Mutex::new(data_rx));
-        glib::idle_add_local(move || {
+        glib::timeout_add_local(UI_DRAIN_INTERVAL, move || {
             let rx = data_rx.lock().unwrap();
             match rx.try_recv() {
                 Ok(entries) => {
@@ -1977,7 +1993,7 @@ Vil du erstatte den?",
             let errors_list = errors_list.clone();
             let toast_tx = toast_tx.clone();
             let seen_errors = seen_errors.clone();
-            glib::idle_add_local(move || {
+            glib::timeout_add_local(UI_DRAIN_INTERVAL, move || {
                 let rx = rx.lock().unwrap();
                 while let Ok((uploads, downloads, up_rate, down_rate)) = rx.try_recv() {
                     rebuild_uploads_list(&uploads_list, &uploads);
@@ -2116,7 +2132,7 @@ Vil du erstatte den?",
         let current_label = status_current_label.clone();
         let live_group = live_group.clone();
         let live_list = live_list.clone();
-        glib::idle_add_local(move || {
+        glib::timeout_add_local(UI_DRAIN_INTERVAL, move || {
             let now = std::time::Instant::now();
             {
                 let rx = live_rx.lock().unwrap();
@@ -2253,7 +2269,7 @@ Vil du erstatte den?",
         let info_app_ver_row = info_app_ver_row.clone();
         let (ver_tx, ver_rx) = std::sync::mpsc::channel::<Option<String>>();
         let ver_rx = Arc::new(Mutex::new(ver_rx));
-        glib::idle_add_local(move || {
+        glib::timeout_add_local(UI_DRAIN_INTERVAL, move || {
             let rx = ver_rx.lock().unwrap();
             match rx.try_recv() {
                 Ok(jotta_ver) => {
@@ -2299,7 +2315,7 @@ Vil du erstatte den?",
         let info_email_row = info_email_row.clone();
         let info_sub_row = info_sub_row.clone();
         let status_shared = Arc::clone(&core.status);
-        glib::timeout_add_local(Duration::from_secs(3), move || {
+        glib::timeout_add_local(INFO_POLL, move || {
             let status = status_shared.lock().unwrap().clone();
             set_row_value(&info_device_row, status.device_name.as_deref().unwrap_or("—"));
             set_row_value(&info_email_row, status.account_email.as_deref().unwrap_or("—"));
@@ -2310,22 +2326,34 @@ Vil du erstatte den?",
 
     // Only Status (plain data) crosses the thread boundary via this channel.
     // The main loop applies it to the widgets; widgets never leave this thread.
+    // Synlighedsflag: minimize-to-tray skjuler vinduet via set_visible(false)
+    // i close_request — polleren backer off når vinduet ikke er synligt.
+    let gui_visible = Arc::new(AtomicBool::new(true));
+    window.connect_notify_local(Some("visible"), {
+        let gui_visible = gui_visible.clone();
+        move |w, _| gui_visible.store(w.is_visible(), Ordering::SeqCst)
+    });
+
     let (status_tx, status_rx) = std::sync::mpsc::channel::<Status>();
     {
         let shutdown = shutdown.clone();
         let live_tx_s = live_tx.clone();
+        let gui_visible = gui_visible.clone();
         std::thread::spawn(move || {
             // Sidste sample til live-hastighed fra status (kun denne tråd rører den).
             let mut last_live: Option<(std::time::Instant, u64, u64)> = None;
+            let mut err_streak: u32 = 0;
             loop {
             // Stop poller når app lukker (sidste vindue væk).
             if shutdown.load(Ordering::SeqCst) {
                 break;
             }
-            let status = match poll_client.status() {
-                Ok(v) => Status::from_json(&v),
+            let res = poll_client.status();
+            let poll_failed = res.is_err();
+            let status = match &res {
+                Ok(v) => Status::from_json(v),
                 // PR #14-mapping også i tråd-polleren: "Not logged in" -> NeedsLogin
-                Err(e) => Status::from_cli_error(&e),
+                Err(e) => Status::from_cli_error(e),
             };
             // Live-feed kilde 1 (status): State.Uploading/Downloading i JSON giver
             // filsti + byte-tællere, MEN mens sync arbejder står der tomme `{}` i
@@ -2475,17 +2503,41 @@ Vil du erstatte den?",
                 *guard = status.clone();
             }
             let _ = status_tx.send(status);
-            std::thread::sleep(Duration::from_secs(if active { 3 } else { 10 }));
+            // Battery-tuned (PR #21): back off ved jottad-fejl eller skjult
+            // vindue; ellers #20's adaptivt interval (3s aktiv / 10s idle).
+            let interval = if poll_failed {
+                err_streak = (err_streak + 1).min(3);
+                match err_streak {
+                    1 => STATUS_POLL_ERROR,
+                    2 => Duration::from_secs(60),
+                    _ => STATUS_POLL_ERROR_MAX,
+                }
+            } else {
+                err_streak = 0;
+                if !gui_visible.load(Ordering::SeqCst) {
+                    STATUS_POLL_HIDDEN
+                } else if active {
+                    STATUS_POLL_ACTIVE_SYNC
+                } else {
+                    STATUS_POLL_IDLE
+                }
+            };
+            std::thread::sleep(interval);
             }
         });
     }
     {
         let status_rx = std::sync::Mutex::new(status_rx);
         let ui = ui.clone();
-        glib::idle_add_local(move || {
+        let mut last_status: Option<Status> = None;
+        glib::timeout_add_local(UI_DRAIN_INTERVAL, move || {
             let rx = status_rx.lock().unwrap();
             while let Ok(status) = rx.try_recv() {
-                ui.apply(&status);
+                // Spring UI-opdatering over når status er uændret (redraw-churn).
+                if last_status.as_ref() != Some(&status) {
+                    ui.apply(&status);
+                    last_status = Some(status);
+                }
             }
             glib::ControlFlow::Continue
         });
@@ -3467,7 +3519,7 @@ fn build_settings_page(
         let up2 = up_row.clone();
         let down2 = down_row.clone();
         let scan2 = scan_row.clone();
-        glib::idle_add_local(move || {
+        glib::timeout_add_local(UI_DRAIN_INTERVAL, move || {
             let rx = cfg_rx.lock().unwrap();
             match rx.try_recv() {
                 Ok(v) => {
@@ -3629,12 +3681,12 @@ fn open_sync_selective_dialog(
 ) {
     // Channel for dialog data: (sync_root, all_folders, currently_ignored).
     // Only plain data crosses the thread boundary; the parent window and all
-    // widgets stay on the main thread via idle_add_local (no Send required).
+    // widgets stay on the main thread via UI-drain timeout (UI_DRAIN_INTERVAL) (no Send required).
     let (data_tx, data_rx) = std::sync::mpsc::channel::<(String, Vec<String>, Vec<String>)>();
     let data_rx = Arc::new(Mutex::new(data_rx));
     let parent = parent.clone();
     let toast_tx_dlg = toast_tx.clone();
-    glib::idle_add_local(move || {
+    glib::timeout_add_local(UI_DRAIN_INTERVAL, move || {
         let rx = data_rx.lock().unwrap();
         match rx.try_recv() {
             Ok((sync_root, all_folders, ignored)) => {
@@ -3898,7 +3950,7 @@ fn open_backup_ignores_dialog(
         let patterns_list = patterns_list.clone();
         let backup_name_idle = backup_name.to_string();
         let toast_tx = toast_tx.clone();
-        glib::idle_add_local(move || {
+        glib::timeout_add_local(UI_DRAIN_INTERVAL, move || {
             let rx = data_rx.lock().unwrap();
             match rx.try_recv() {
                 Ok(patterns) => {
@@ -3968,7 +4020,7 @@ fn open_backup_ignores_dialog(
                 let patterns_list = patterns_list.clone();
                 let backup_name_r = backup_name.clone();
                 let toast_tx_r = toast_tx.clone();
-                glib::idle_add_local(move || {
+                glib::timeout_add_local(UI_DRAIN_INTERVAL, move || {
                     let rx = refresh_rx.lock().unwrap();
                     match rx.try_recv() {
                         Ok(patterns) => {
@@ -4083,7 +4135,7 @@ fn rebuild_backup_ignores_list(
                     let list_r = list.clone();
                     let backup_name_r = backup_name.clone();
                     let toast_tx_r = toast_tx.clone();
-                    glib::idle_add_local(move || {
+                    glib::timeout_add_local(UI_DRAIN_INTERVAL, move || {
                         let rx = refresh_rx.lock().unwrap();
                         match rx.try_recv() {
                             Ok(patterns) => {
